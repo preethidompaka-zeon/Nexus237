@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>PaperGen AI | Smart Question Paper Generator</title>
+
+    <meta name="description" content="Create balanced, customized question papers with AI-powered question generation.">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <!-- Navigation -->
+    <nav class="navbar">
+        <a href="#" class="logo">
+            <span class="logo-icon">P</span>
+            <span>PaperGen<span class="ai"> AI</span></span>
+        </a>
+
+        <div class="nav-links">
+            <a href="#home">Home</a>
+            <a href="#features">Features</a>
+            <a href="#generator">Generator</a>
+            <a href="#about">About</a>
+        </div>
+
+        <a href="#generator" class="nav-button">Get Started ↗</a>
+    </nav>
+
+    <!-- Hero Section -->
+    <section class="hero" id="home">
+
+        <div class="hero-content">
+
+            <div class="hero-tag">
+                ✦ AI POWERED EDUCATION
+            </div>
+
+            <h1>
+                Create smarter<br>
+                question papers with
+                <span>AI.</span>
+            </h1>
+
+            <p>
+                Transform your syllabus into structured,
+                balanced and customized question papers
+                in just a few clicks.
+            </p>
+
+            <div class="hero-actions">
+                <a href="#generator" class="primary-button">
+                    Create Question Paper →
+                </a>
+
+                <a href="#features" class="secondary-button">
+                    Explore Features
+                </a>
+            </div>
+
+            <div class="hero-note">
+                ✓ Smart generation &nbsp; ✓ Custom difficulty
+                &nbsp; ✓ Easy export
+            </div>
+
+        </div>
+
+        <div class="hero-visual">
+            <div class="preview-card">
+                <div class="preview-top">
+                    <span>📄</span>
+                    <span>Paper Preview</span>
+                    <span class="status">Ready</span>
+                </div>
+
+                <div class="preview-content">
+                    <div class="preview-line long"></div>
+                    <div class="preview-line medium"></div>
+
+                    <div class="preview-divider"></div>
+
+                    <h4>SECTION A</h4>
+                    <p>1. Answer the following questions.</p>
+                    <div class="preview-line long"></div>
+                    <p>2. Explain the important concepts.</p>
+                    <div class="preview-line medium"></div>
+
+                    <div class="preview-divider"></div>
+
+                    <h4>SECTION B</h4>
+                    <p>3. Discuss with suitable examples.</p>
+                    <div class="preview-line long"></div>
+                </div>
+
+                <div class="preview-footer">
+                    <span>AI Generated Preview</span>
+                    <span>✦ PaperGen AI</span>
+                </div>
+            </div>
+        </div>
+
+    </section>
+
+    <!-- Features -->
+    <section class="features" id="features">
+
+        <div class="section-heading">
+            <span>WHY PAPERGEN AI</span>
+            <h2>Everything you need to create better papers.</h2>
+            <p>Powerful tools designed to make question paper creation simple.</p>
+        </div>
+
+        <div class="feature-grid">
+
+            <div class="feature-card">
+                <div class="feature-icon">✦</div>
+                <h3>AI Question Generation</h3>
+                <p>Generate relevant questions from your selected syllabus and topics.</p>
+            </div>
+
+            <div class="feature-card">
+                <div class="feature-icon">⚖</div>
+                <h3>Balanced Marks</h3>
+                <p>Organize questions according to your selected total marks.</p>
+            </div>
+
+            <div class="feature-card">
+                <div class="feature-icon">◈</div>
+                <h3>Custom Difficulty</h3>
+                <p>Choose easy, medium or hard questions for your examination.</p>
+            </div>
+
+            <div class="feature-card">
+                <div class="feature-icon">▤</div>
+                <h3>Easy Export</h3>
+                <p>Prepare structured question papers ready for review and download.</p>
+            </div>
+
+        </div>
+    </section>
+
+    <!-- Generator -->
+    <section class="generator-section" id="generator">
+
+        <div class="section-heading">
+            <span>GET STARTED</span>
+            <h2>Create your question paper</h2>
+            <p>Enter your requirements to prepare a customized paper.</p>
+        </div>
+
+        <div class="generator-card">
+
+            <form id="paperForm">
+
+                <div class="form-grid">
+
+                    <div class="form-group">
+                        <label for="subject">Subject Name</label>
+                        <input
+                            type="text"
+                            id="subject"
+                            name="subject"
+                            placeholder="e.g. Engineering Mathematics"
+                            required>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="difficulty">Difficulty Level</label>
+                        <select id="difficulty" name="difficulty">
+                            <option value="Easy">Easy</option>
+                            <option value="Medium" selected>Medium</option>
+                            <option value="Hard">Hard</option>
+                            <option value="Mixed">Mixed</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group full-width">
+                        <label for="topic">Topics / Units</label>
+                        <textarea
+                            id="topic"
+                            name="topic"
+                            rows="4"
+                            placeholder="Enter your syllabus topics or units..."
+                            required></textarea>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="marks">Total Marks</label>
+                        <select id="marks" name="marks">
+                            <option value="30">30 Marks</option>
+                            <option value="50">50 Marks</option>
+                            <option value="70">70 Marks</option>
+                            <option value="100">100 Marks</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="duration">Exam Duration</label>
+                        <select id="duration" name="duration">
+                            <option value="1 hour">1 Hour</option>
+                            <option value="2 hours" selected>2 Hours</option>
+                            <option value="3 hours">3 Hours</option>
+                        </select>
+                    </div>
+
+                </div>
+
+                <button type="submit" class="generate-button">
+                    ✦ Generate Question Paper
+                </button>
+
+                <p class="form-note">
+                    AI-generated questions should be reviewed by a teacher.
+                </p>
+
+            </form>
+
+        </div>
+    </section>
+
+    <!-- About -->
+    <section class="about" id="about">
+        <span>BUILT FOR BETTER LEARNING</span>
+        <h2>Less time creating papers.<br>More time inspiring learning.</h2>
+        <p>PaperGen AI — an AI-powered question paper generation project built for IGNITE 2026.</p>
+    </section>
+
+    <!-- Footer -->
+    <footer>
+        <a href="#home" class="logo">
+            <span class="logo-icon">P</span>
+            <span>PaperGen<span class="ai"> AI</span></span>
+        </a>
+
+        <p>© 2026 PaperGen AI | IGNITE Hackathon</p>
+    </footer>
+
+    <script src="script.js"></script>
+
+</body>
+</html>
