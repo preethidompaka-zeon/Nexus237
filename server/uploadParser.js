@@ -1,0 +1,206 @@
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const pdfParse = require('pdf-parse');
+
+export async function extractTextFromUpload(file) {
+  const ext = (file.originalname.split('.').pop() || '').toLowerCase();
+  if (ext === 'pdf' || file.mimetype === 'application/pdf') {
+    const parsed = await pdfParse(file.buffer);
+    return { ext, text: parsed.text || '' };
+  }
+  return { ext, text: file.buffer.toString('utf-8') };
+}
+
+function cleanLine(line) {
+  return line.replace(/\s+/g, ' ').trim();
+}
+
+export function parseSyllabusText(rawText, fallbackName = '') {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map(cleanLine)
+    .filter(Boolean);
+
+  let detectedSubject = '';
+  const units = [];
+
+  for (const line of lines) {
+    const subjectMatch = line.match(/^(?:subject|course(?:\s+name)?|title)\s*[:\-–]\s*(.+)$/i);
+    if (subjectMatch && !detectedSubject) {
+      detectedSubject = subjectMatch[1].trim();
+      continue;
+    }
+
+    const unitMatch = line.match(
+      /^(?:unit|module|chapter|topic)\s*[-#:]?\s*\d*\s*[:\-–.]?\s*(.+)$/i
+    );
+    if (unitMatch) {
+      const candidate = unitMatch[1].trim();
+      if (candidate.length >= 3 && candidate.length <= 120) {
+        units.push(candidate);
+      }
+      continue;
+    }
+
+    const numberedHeading = line.match(/^(?:\d+[\.\)]|[IVX]+[\.\)])\s+(.+)$/);
+    if (numberedHeading) {
+      const candidate = numberedHeading[1].trim();
+      if (candidate.length >= 3 && candidate.length <= 100 && !candidate.endsWith('?')) {
+        units.push(candidate);
+      }
+    }
+  }
+
+  // If no explicit unit headings were found, fall back to comma-separated or short lines
+  if (units.length === 0) {
+    for (const line of lines) {
+      if (line.includes(',') && line.length < 220) {
+        line
+          .split(',')
+          .map((p) => p.trim())
+          .filter((p) => p.length >= 3 && p.length <= 90)
+          .forEach((p) => units.push(p));
+      } else if (line.length >= 4 && line.length <= 80 && !line.endsWith('?')) {
+        units.push(line);
+      }
+      if (units.length >= 8) break;
+    }
+  }
+
+  if (!detectedSubject && fallbackName) {
+    detectedSubject = fallbackName
+      .replace(/\.[^.]+$/, '')
+      .replace(/[_-]+/g, ' ')
+      .trim();
+  }
+
+  const uniqueUnits = [...new Set(units)].slice(0, 10);
+
+  return {
+    subject: detectedSubject,
+    units: uniqueUnits,
+    previewText: rawText.slice(0, 500),
+  };
+}
+
+function parseMarksHint(line, defaultMarks) {
+  const m = line.match(/[\[(](\d{1,2})\s*(?:m|marks?)[\])]/i);
+  if (m) {
+    const val = Number(m[1]);
+    if (val >= 1 && val <= 20) return val;
+  }
+  return Number(defaultMarks) || 2;
+}
+
+function parseDifficultyHint(line, defaultDifficulty) {
+  const m = line.match(/\b(easy|medium|hard)\b/i);
+  if (m) {
+    const word = m[1].toLowerCase();
+    return word.charAt(0).toUpperCase() + word.slice(1);
+  }
+  return defaultDifficulty || 'Medium';
+}
+
+export function parseQuestionsFromUpload({
+  ext,
+  rawText,
+  defaultSubject = 'General',
+  defaultUnit = 'Unit 1',
+  defaultMarks = 2,
+  defaultDifficulty = 'Medium',
+}) {
+  if (ext === 'json') {
+    const parsed = JSON.parse(rawText);
+    const arr = Array.isArray(parsed) ? parsed : parsed.questions || [];
+    return arr
+      .filter((item) => item && typeof item.text === 'string' && item.text.trim())
+      .map((item) => ({
+        subject: (item.subject || defaultSubject).trim(),
+        unit: (item.unit || defaultUnit).trim(),
+        marks: Number(item.marks) || Number(defaultMarks) || 2,
+        difficulty: item.difficulty || defaultDifficulty || 'Medium',
+        text: item.text.trim(),
+      }));
+  }
+
+  if (ext === 'csv') {
+    const rows = rawText
+      .split(/\r?\n/)
+      .map((r) => r.trim())
+      .filter(Boolean);
+    const results = [];
+    rows.forEach((row, idx) => {
+      const cols = row.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+      if (idx === 0 && cols.some((c) => /^question|text$/i.test(c))) {
+        return; // skip CSV header
+      }
+      if (cols.length >= 5) {
+        results.push({
+          subject: cols[0] || defaultSubject,
+          unit: cols[1] || defaultUnit,
+          marks: Number(cols[2]) || Number(defaultMarks) || 2,
+          difficulty: cols[3] || defaultDifficulty || 'Medium',
+          text: cols.slice(4).join(', '),
+        });
+      } else if (cols.length >= 2) {
+        results.push({
+          subject: defaultSubject,
+          unit: cols[0] || defaultUnit,
+          marks: Number(defaultMarks) || 2,
+          difficulty: defaultDifficulty || 'Medium',
+          text: cols.slice(1).join(', '),
+        });
+      } else if (cols[0]) {
+        results.push({
+          subject: defaultSubject,
+          unit: defaultUnit,
+          marks: Number(defaultMarks) || 2,
+          difficulty: defaultDifficulty || 'Medium',
+          text: cols[0],
+        });
+      }
+    });
+    return results.filter((q) => q.text.length >= 6);
+  }
+
+  // .txt, .md, .pdf
+  const lines = rawText
+    .split(/\r?\n/)
+    .map(cleanLine)
+    .filter(Boolean);
+
+  let currentUnit = defaultUnit;
+  const questions = [];
+
+  for (const line of lines) {
+    const unitHeading = line.match(/^(?:unit|module|chapter)\s*\d*\s*[:\-–.]\s*(.+)$/i);
+    if (unitHeading) {
+      currentUnit = unitHeading[1].trim();
+      continue;
+    }
+
+    const isQuestionLine =
+      /^(?:q\.?\s*\d+|\d+[\.\)])\s+/i.test(line) || line.endsWith('?');
+    if (!isQuestionLine && lines.length > 10) {
+      continue;
+    }
+
+    const cleanedText = line
+      .replace(/^(?:q\.?\s*\d+|\d+[\.\)]|[-*•])\s+/i, '')
+      .replace(/[\[(]\d{1,2}\s*(?:m|marks?)[\])]/gi, '')
+      .trim();
+
+    if (cleanedText.length >= 8) {
+      questions.push({
+        subject: defaultSubject,
+        unit: currentUnit,
+        marks: parseMarksHint(line, defaultMarks),
+        difficulty: parseDifficultyHint(line, defaultDifficulty),
+        text: cleanedText,
+      });
+    }
+  }
+
+  return questions;
+}
