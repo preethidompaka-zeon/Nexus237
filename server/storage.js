@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { INITIAL_QUESTION_BANK } from '../src/data/questionBank.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, 'db.json');
-const TMP_PATH = path.join(__dirname, 'db.json.tmp');
+const DATA_DIR = process.env.VERCEL ? '/tmp' : __dirname;
+const DB_PATH = path.join(DATA_DIR, 'papergen-db.json');
+const TMP_PATH = path.join(DATA_DIR, 'papergen-db.json.tmp');
 
 function createSeedData() {
   return {

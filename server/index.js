@@ -720,14 +720,18 @@ app.post('/api/papers/:id/finalize', (req, res) => {
   });
 });
 
-// Serve built frontend in production
-if (fs.existsSync(DIST_DIR)) {
+// Serve built frontend in standalone production (not needed on Vercel static CDN)
+if (!process.env.VERCEL && fs.existsSync(DIST_DIR)) {
   app.use(express.static(DIST_DIR));
   app.get('/{*splat}', (_req, res) => {
     res.sendFile(path.join(DIST_DIR, 'index.html'));
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`PaperGen AI server running on http://localhost:${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`PaperGen AI server running on http://localhost:${PORT}`);
+  });
+}
+
+export default app;

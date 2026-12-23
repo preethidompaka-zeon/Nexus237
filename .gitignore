@@ -4,3 +4,5 @@ dist/
 .env.local
 desktop.ini
 server/db.json
+server/papergen-db.json
+server/*.tmp
