@@ -1,3 +1,45 @@
+export const BLOOM_LEVELS = [
+  'Remember',
+  'Understand',
+  'Apply',
+  'Analyze',
+  'Evaluate',
+  'Create',
+];
+
+export const QUESTION_TYPES = [
+  'Short Answer',
+  'Long Answer',
+  'MCQ',
+  'Numerical Problem',
+  'Programming',
+  'Case-Based',
+];
+
+const BLOOM_VERB_MAP = {
+  Remember: ['define', 'state', 'list', 'name', 'identify', 'recall', 'what is', 'mention'],
+  Understand: ['explain', 'describe', 'summarize', 'classify', 'illustrate', 'discuss', 'interpret'],
+  Apply: ['solve', 'calculate', 'find', 'demonstrate', 'compute', 'use', 'construct', 'convert', 'trace'],
+  Analyze: ['analyze', 'compare', 'contrast', 'differentiate', 'distinguish', 'examine', 'diagnose'],
+  Evaluate: ['evaluate', 'justify', 'assess', 'verify', 'prove', 'critically', 'judge'],
+  Create: ['design', 'formulate', 'architect', 'develop', 'propose', 'create', 'devise'],
+};
+
+/**
+ * Infers Bloom's Taxonomy cognitive level from question text and difficulty.
+ */
+export function inferBloomLevel(text = '', difficulty = 'Medium') {
+  const lower = String(text).toLowerCase();
+  for (const level of ['Create', 'Evaluate', 'Analyze', 'Apply', 'Understand', 'Remember']) {
+    if (BLOOM_VERB_MAP[level].some((verb) => lower.includes(verb))) {
+      return level;
+    }
+  }
+  if (difficulty === 'Easy') return 'Remember';
+  if (difficulty === 'Hard') return 'Analyze';
+  return 'Understand';
+}
+
 export const PAPER_TEMPLATES = [
   {
     id: 'university-standard',
@@ -275,10 +317,89 @@ export function rephraseQuestionText(text, marks, difficulty) {
   cleaned = cleaned.replace(/[.?!]+$/, '').trim();
   const nextStyle = pool[(currentIndex + 1) % pool.length];
   const body = `${cleaned.charAt(0).toLowerCase()}${cleaned.slice(1)}`;
-  return `${nextStyle.prefix}${body}${nextStyle.suffix}`;
+  const ending = nextStyle.suffix || '.';
+  return `${nextStyle.prefix}${body}${ending}`;
 }
 
-function buildSyntheticQuestion(subject, unit, marks, difficulty, index, excludedTexts = []) {
+function buildSyntheticQuestion(
+  subject,
+  unit,
+  marks,
+  difficulty,
+  index,
+  excludedTexts = [],
+  questionType = 'Short Answer'
+) {
+  if (questionType === 'MCQ') {
+    const mcqVariants = [
+      `Which of the following best describes ${unit} in ${subject}? (A) Core principle (B) Boundary case (C) Linear model (D) None of these`,
+      `In ${subject}, ${unit} is primarily used to solve which type of problem? (A) Optimization (B) Classification (C) Transformation (D) Verification`,
+      `Identify the correct property of ${unit} (${subject}): (A) Always invariant (B) Context-dependent (C) Undefined (D) Constant`,
+    ];
+    const picked =
+      mcqVariants.find((v) => !excludedTexts.includes(v)) ||
+      `${mcqVariants[index % mcqVariants.length]} [Q${index + 1}]`;
+    return {
+      id: `ai-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+      subject,
+      unit,
+      marks,
+      difficulty,
+      questionType: 'MCQ',
+      bloomLevel: inferBloomLevel(picked, difficulty),
+      text: picked,
+      used: false,
+      source: 'AI Generated',
+    };
+  }
+
+  if (questionType === 'Programming') {
+    const codeText = `Write a clean program or algorithm implementing ${unit} in ${subject}, and analyze its time and space complexity. [Set ${index + 1}]`;
+    return {
+      id: `ai-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+      subject,
+      unit,
+      marks,
+      difficulty,
+      questionType: 'Programming',
+      bloomLevel: 'Create',
+      text: codeText,
+      used: false,
+      source: 'AI Generated',
+    };
+  }
+
+  if (questionType === 'Numerical Problem') {
+    const numText = `Solve a numerical problem demonstrating ${unit} in ${subject} showing all intermediate calculation steps. [Case ${index + 1}]`;
+    return {
+      id: `ai-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+      subject,
+      unit,
+      marks,
+      difficulty,
+      questionType: 'Numerical Problem',
+      bloomLevel: 'Apply',
+      text: numText,
+      used: false,
+      source: 'AI Generated',
+    };
+  }
+
+  if (questionType === 'Case-Based') {
+    const caseText = `Case Study: A system relies on ${unit} in ${subject}. Analyze the scenario, identify potential bottlenecks, and propose an effective solution. [Case ${index + 1}]`;
+    return {
+      id: `ai-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+      subject,
+      unit,
+      marks,
+      difficulty,
+      questionType: 'Case-Based',
+      bloomLevel: 'Analyze',
+      text: caseText,
+      used: false,
+      source: 'AI Generated',
+    };
+  }
   const bank = {
     2: {
       Easy: [
@@ -383,6 +504,8 @@ function buildSyntheticQuestion(subject, unit, marks, difficulty, index, exclude
     unit,
     marks,
     difficulty,
+    questionType,
+    bloomLevel: inferBloomLevel(baseText, difficulty),
     text: baseText,
     used: false,
     source: 'AI Generated',
@@ -489,12 +612,14 @@ export function generateBalancedPaper({
       const count = Math.max(1, Number(sec.questionCount) || 1);
       const marksEach = Math.max(1, Number(sec.marksPerQuestion) || 2);
       const withChoice = Boolean(sec.withChoice);
+      const questionType = sec.questionType || (marksEach <= 2 ? 'Short Answer' : 'Long Answer');
       for (let i = 0; i < count; i += 1) {
         slotAssignments.push({
           marks: marksEach,
           unit: cleanUnits[unitCursor % cleanUnits.length],
           section: sec.name,
           withChoice,
+          questionType,
         });
         unitCursor += 1;
       }
@@ -553,6 +678,8 @@ export function generateBalancedPaper({
         marks: slot.marks,
         unit: slot.unit,
         section: slot.section,
+        bloomLevel: bankItem.bloomLevel || inferBloomLevel(bankItem.text, bankItem.difficulty),
+        co: `CO${(cleanUnits.findIndex((u) => u.toLowerCase() === slot.unit.toLowerCase()) % 6) + 1 || 1}`,
         source: 'Question Bank',
         reviewed: false,
       };
@@ -563,11 +690,13 @@ export function generateBalancedPaper({
         slot.marks,
         targetDifficulty,
         idx,
-        chosenTexts
+        chosenTexts,
+        slot.questionType
       );
       picked = {
         ...synthetic,
         section: slot.section,
+        co: `CO${(cleanUnits.findIndex((u) => u.toLowerCase() === slot.unit.toLowerCase()) % 6) + 1 || 1}`,
         reviewed: false,
       };
     }
@@ -625,6 +754,8 @@ export function generateUniqueSwapQuestion({
       marks: targetQ.marks,
       unit: targetQ.unit,
       section: targetQ.section,
+      bloomLevel: picked.bloomLevel || inferBloomLevel(picked.text, picked.difficulty),
+      co: targetQ.co || 'CO1',
       source: 'Question Bank (Swapped)',
       reviewed: false,
     };
@@ -642,7 +773,134 @@ export function generateUniqueSwapQuestion({
   return {
     ...synthetic,
     section: targetQ.section,
+    co: targetQ.co || 'CO1',
     source: 'AI Generated (Swapped)',
     reviewed: false,
   };
+}
+
+/**
+ * Generates a concise teacher answer key / marking rubric hint for a question.
+ */
+export function buildAnswerKeyHint(q) {
+  if (q.answerKey) return q.answerKey;
+  const bloom = q.bloomLevel || inferBloomLevel(q.text, q.difficulty);
+  if (q.marks <= 2) {
+    return `Key points: Accurate definition/statement of ${q.unit} (${q.marks}M for core concept & 1 example).`;
+  }
+  if (q.marks <= 5) {
+    return `Rubric (${q.marks}M): Core explanation (${Math.ceil(q.marks * 0.4)}M), ${bloom.toLowerCase()} illustration/steps (${Math.floor(q.marks * 0.6)}M).`;
+  }
+  return `Rubric (${q.marks}M): Principles/derivation (4M), worked example/diagram (${Math.max(2, q.marks - 6)}M), conclusion/analysis (2M).`;
+}
+
+/**
+ * Audits a single question and returns { score, status, issues }.
+ * Status is 'Passed', 'Needs Review', or 'Failed'.
+ */
+export function auditQuestionQuality(q) {
+  const issues = [];
+  let score = 100;
+  const text = String(q.text || '').trim();
+  const bloom = q.bloomLevel || inferBloomLevel(text, q.difficulty);
+
+  if (text.length < 18) {
+    issues.push('Question text is too short.');
+    score -= 35;
+  }
+  if (!/[.?)]$/.test(text)) {
+    issues.push('Missing ending punctuation.');
+    score -= 10;
+  }
+  if (/\b(etc\.?|stuff|things|something)\b/i.test(text)) {
+    issues.push('Ambiguous wording detected.');
+    score -= 15;
+  }
+  if (Number(q.marks) >= 8 && bloom === 'Remember') {
+    issues.push(`High-mark (${q.marks}M) question uses low-order "Remember" verb.`);
+    score -= 20;
+  }
+  if (Number(q.marks) <= 2 && (bloom === 'Create' || bloom === 'Evaluate')) {
+    issues.push(`Low-mark (${q.marks}M) question asks for "${bloom}" — consider 5M+.`);
+    score -= 15;
+  }
+
+  const finalScore = Math.max(0, score);
+  let status = 'Passed';
+  if (finalScore < 65) status = 'Failed';
+  else if (issues.length > 0 || finalScore < 90) status = 'Needs Review';
+
+  return { score: finalScore, status, issues };
+}
+
+/**
+ * Audits the entire paper for quality score, similarity, and action items.
+ */
+export function auditPaperQuality(questions = []) {
+  if (questions.length === 0) return { score: 100, warnings: [] };
+  const qAudits = questions.map((q) => auditQuestionQuality(q));
+  const avgScore = Math.round(
+    qAudits.reduce((sum, a) => sum + a.score, 0) / qAudits.length
+  );
+  const warnings = qAudits
+    .flatMap((a, idx) => a.issues.map((iss) => `Q${idx + 1}: ${iss}`))
+    .slice(0, 5);
+  return { score: avgScore, warnings };
+}
+
+/**
+ * Generates N distinct sets (Set A, Set B, Set C) using the same blueprint.
+ */
+export function generatePaperSets({
+  setCount = 1,
+  subject,
+  units,
+  difficulty,
+  totalMarks,
+  templateId,
+  questionBank,
+  sections,
+}) {
+  const count = Math.max(1, Math.min(3, Number(setCount) || 1));
+  const setLabels = ['A', 'B', 'C'];
+  const usedAcrossSets = new Set();
+  const sets = {};
+
+  for (let s = 0; s < count; s += 1) {
+    const label = setLabels[s];
+    const filteredBank = questionBank.map((q) =>
+      usedAcrossSets.has(q.id) ? { ...q, used: true } : q
+    );
+    const questions = generateBalancedPaper({
+      subject,
+      units,
+      difficulty,
+      totalMarks,
+      templateId,
+      questionBank: filteredBank,
+      sections,
+    }).map((q, idx) => {
+      usedAcrossSets.add(q.id);
+      if (q.alternative?.id) usedAcrossSets.add(q.alternative.id);
+      // For Set B/C, slightly vary synthetic questions if they weren't from the bank
+      if (s > 0 && q.source === 'AI Generated') {
+        const variedText = rephraseQuestionText(q.text, q.marks, q.difficulty);
+        return {
+          ...q,
+          id: `${q.id}-set${label}-${idx}`,
+          text: variedText,
+          bloomLevel: inferBloomLevel(variedText, q.difficulty),
+          answerKey: buildAnswerKeyHint({ ...q, text: variedText }),
+        };
+      }
+      return {
+        ...q,
+        answerKey: buildAnswerKeyHint(q),
+      };
+    });
+
+    sets[label] = questions;
+  }
+
+  return sets;
 }

@@ -2,13 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
 import { api } from './api/client';
 import {
+  BLOOM_LEVELS,
   INITIAL_QUESTION_BANK,
   PAPER_TEMPLATES,
+  QUESTION_TYPES,
+  auditPaperQuality,
+  auditQuestionQuality,
+  buildAnswerKeyHint,
   computeSimilarity,
   generateUniqueSwapQuestion,
+  inferBloomLevel,
   rephraseQuestionText,
 } from './data/questionBank';
-import { exportPaperToPDF, exportPaperToWord } from './utils/exportPaper';
+import { exportPaperToDocx, exportPaperToPDF } from './utils/exportPaper';
 
 const SUBJECT_PRESETS = [
   {
@@ -44,10 +50,10 @@ const SUBJECT_PRESETS = [
 ];
 
 const DEFAULT_SECTIONS = [
-  { name: 'A', enabled: true, questionCount: 5, answerAny: 5, marksPerQuestion: 2, withChoice: false },
-  { name: 'B', enabled: true, questionCount: 4, answerAny: 4, marksPerQuestion: 10, withChoice: false },
-  { name: 'C', enabled: false, questionCount: 2, answerAny: 2, marksPerQuestion: 10, withChoice: false },
-  { name: 'D', enabled: false, questionCount: 2, answerAny: 2, marksPerQuestion: 5, withChoice: false },
+  { name: 'A', enabled: true, questionCount: 5, answerAny: 5, marksPerQuestion: 2, questionType: 'Short Answer', withChoice: false },
+  { name: 'B', enabled: true, questionCount: 4, answerAny: 4, marksPerQuestion: 10, questionType: 'Long Answer', withChoice: false },
+  { name: 'C', enabled: false, questionCount: 2, answerAny: 2, marksPerQuestion: 10, questionType: 'Case-Based', withChoice: false },
+  { name: 'D', enabled: false, questionCount: 2, answerAny: 2, marksPerQuestion: 5, questionType: 'Numerical Problem', withChoice: false },
 ];
 
 function Logo() {
@@ -84,9 +90,23 @@ function App() {
   const [duration, setDuration] = useState('2 hours');
   const [templateId, setTemplateId] = useState(PAPER_TEMPLATES[0].id);
   const [collegeName, setCollegeName] = useState('');
+  const [department, setDepartment] = useState('');
+  const [semester, setSemester] = useState('');
+  const [paperCode, setPaperCode] = useState('');
+  const [examDate, setExamDate] = useState('');
+  const [setCount, setSetCount] = useState(1);
+  const [teacherInstructions, setTeacherInstructions] = useState('');
+  const [blueprintPrompt, setBlueprintPrompt] = useState('');
+  const [isParsingBlueprint, setIsParsingBlueprint] = useState(false);
+  const [blueprintInfo, setBlueprintInfo] = useState('');
 
   const [activePaperId, setActivePaperId] = useState(null);
   const [activePaperSections, setActivePaperSections] = useState([]);
+  const [paperSets, setPaperSets] = useState({ A: [] });
+  const [setComparison, setSetComparison] = useState(null);
+  const [activeSetLabel, setActiveSetLabel] = useState('A');
+  const [showAnswerKey, setShowAnswerKey] = useState(false);
+  const [showPrintTags, setShowPrintTags] = useState(false);
   const [generatedQuestions, setGeneratedQuestions] = useState([]);
   const [isGenerating, setIsGenerating] = useState(false);
   const [editingId, setEditingId] = useState(null);
@@ -96,16 +116,35 @@ function App() {
 
   const [showBankModal, setShowBankModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showAnalyticsModal, setShowAnalyticsModal] = useState(false);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem('papergen_auth_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authRoles, setAuthRoles] = useState([]);
+  const [analyticsData, setAnalyticsData] = useState(null);
+  const [bankSearch, setBankSearch] = useState('');
+  const [bankFilterDiff, setBankFilterDiff] = useState('All');
+  const [bankFilterBloom, setBankFilterBloom] = useState('All');
+  const [bankFilterStatus, setBankFilterStatus] = useState('All');
   const [bankError, setBankError] = useState('');
   const [uploadStatus, setUploadStatus] = useState('');
   const [isUploadingSyllabus, setIsUploadingSyllabus] = useState(false);
   const [isUploadingBank, setIsUploadingBank] = useState(false);
   const [bankUploadInfo, setBankUploadInfo] = useState('');
+  const [syllabusAnalysis, setSyllabusAnalysis] = useState(null);
+  const [isAnalyzingSyllabus, setIsAnalyzingSyllabus] = useState(false);
   const [newBankQ, setNewBankQ] = useState({
     subject: '',
     unit: '',
     marks: 2,
     difficulty: 'Medium',
+    bloomLevel: 'Understand',
     text: '',
   });
   const [formError, setFormError] = useState('');
@@ -116,15 +155,17 @@ function App() {
     let active = true;
     async function loadInitialData() {
       try {
-        const [health, qRes, pRes] = await Promise.all([
+        const [health, qRes, pRes, rolesRes] = await Promise.all([
           api.getHealth(),
           api.getQuestions(),
           api.getPapers(),
+          api.getAuthRoles().catch(() => ({ roles: [] })),
         ]);
         if (!active) return;
         setBackendStatus({ connected: true, aiMode: health.aiMode });
         setQuestionBank(qRes.questions);
         setSavedPapers(pRes.papers);
+        setAuthRoles(rolesRes.roles || []);
       } catch {
         if (!active) return;
         setBackendStatus({ connected: false, aiMode: 'offline' });
@@ -215,6 +256,13 @@ function App() {
       }
     }
 
+    const bloomLevelsPresent = new Set(
+      generatedQuestions.map(
+        (q) => q.bloomLevel || inferBloomLevel(q.text, q.difficulty)
+      )
+    );
+    const qualityAudit = auditPaperQuality(generatedQuestions);
+
     return {
       total,
       matchesTarget: total === Number(marks),
@@ -222,6 +270,10 @@ function App() {
       approvedCount,
       allApproved,
       maxSimilarityPct: Math.round(maxSimilarity * 100),
+      bloomCount: bloomLevelsPresent.size,
+      bloomList: [...bloomLevelsPresent].join(', '),
+      qualityScore: qualityAudit.score,
+      qualityWarnings: qualityAudit.warnings,
     };
   }, [generatedQuestions, groupedSections, marks, parsedUnits]);
 
@@ -237,14 +289,25 @@ function App() {
 
   async function syncPaperQuestions(nextQuestions) {
     setGeneratedQuestions(nextQuestions);
+    setPaperSets((prev) => ({ ...prev, [activeSetLabel]: nextQuestions }));
     if (activePaperId) {
       try {
-        const res = await api.updatePaper(activePaperId, { questions: nextQuestions, collegeName });
+        const res = await api.updatePaper(activePaperId, {
+          questions: nextQuestions,
+          collegeName,
+          setLabel: activeSetLabel,
+        });
         setSavedPapers((prev) => prev.map((p) => (p.id === activePaperId ? res.paper : p)));
       } catch {
         // Keep local UI responsive
       }
     }
+  }
+
+  function handleSelectSet(label) {
+    setActiveSetLabel(label);
+    setGeneratedQuestions(paperSets[label] || []);
+    setEditingId(null);
   }
 
   function updateSection(name, patch) {
@@ -266,6 +329,7 @@ function App() {
           questionCount: 2,
           answerAny: 2,
           marksPerQuestion: 5,
+          questionType: 'Short Answer',
           withChoice: false,
         },
       ];
@@ -297,18 +361,28 @@ function App() {
         difficulty,
         totalMarks: computedTotalMarks,
         sections: enabledSections,
+        setCount: Number(setCount) || 1,
         templateId,
         collegeName,
+        department,
+        semester,
+        paperCode,
+        examDate,
         duration,
+        teacherInstructions,
       });
 
+      const setsObj = res.paper.sets || { A: res.paper.questions };
       setActivePaperId(res.paper.id);
       setActivePaperSections(res.paper.sections || enabledSections);
-      setGeneratedQuestions(res.paper.questions);
+      setPaperSets(setsObj);
+      setSetComparison(res.paper.setComparison || null);
+      setActiveSetLabel('A');
+      setGeneratedQuestions(setsObj.A || res.paper.questions);
       setSwappedSeenTexts(
-        res.paper.questions.flatMap((q) =>
-          q.alternative ? [q.text, q.alternative.text] : [q.text]
-        )
+        Object.values(setsObj)
+          .flat()
+          .flatMap((q) => (q.alternative ? [q.text, q.alternative.text] : [q.text]))
       );
       setSavedPapers((prev) => [res.paper, ...prev.filter((p) => p.id !== res.paper.id)]);
       setFinalized(false);
@@ -367,8 +441,15 @@ function App() {
   async function handleRephrase(id, isAlternative = false) {
     if (activePaperId) {
       try {
-        const res = await api.rephrasePaperQuestion(activePaperId, id, isAlternative);
-        setGeneratedQuestions(res.paper.questions);
+        const res = await api.rephrasePaperQuestion(
+          activePaperId,
+          id,
+          isAlternative,
+          activeSetLabel
+        );
+        const setsObj = res.paper.sets || { A: res.paper.questions };
+        setPaperSets(setsObj);
+        setGeneratedQuestions(setsObj[activeSetLabel] || res.paper.questions);
         setSavedPapers((prev) => prev.map((p) => (p.id === activePaperId ? res.paper : p)));
         return;
       } catch {
@@ -411,8 +492,16 @@ function App() {
 
     if (activePaperId) {
       try {
-        const res = await api.swapPaperQuestion(activePaperId, targetQ.id, seen, isAlternative);
-        setGeneratedQuestions(res.paper.questions);
+        const res = await api.swapPaperQuestion(
+          activePaperId,
+          targetQ.id,
+          seen,
+          isAlternative,
+          activeSetLabel
+        );
+        const setsObj = res.paper.sets || { A: res.paper.questions };
+        setPaperSets(setsObj);
+        setGeneratedQuestions(setsObj[activeSetLabel] || res.paper.questions);
         setSwappedSeenTexts([...seen, res.question.text]);
         setSavedPapers((prev) => prev.map((p) => (p.id === activePaperId ? res.paper : p)));
         return;
@@ -476,6 +565,76 @@ function App() {
     syncPaperQuestions(next);
   }
 
+  function handleMoveQuestion(qId, direction) {
+    const idx = generatedQuestions.findIndex((q) => q.id === qId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= generatedQuestions.length) return;
+    if (generatedQuestions[targetIdx].section !== generatedQuestions[idx].section) return;
+    const copy = [...generatedQuestions];
+    [copy[idx], copy[targetIdx]] = [copy[targetIdx], copy[idx]];
+    syncPaperQuestions(copy);
+  }
+
+  function handleChangeQuestionMarks(qId, newMarks) {
+    const val = Math.max(1, Math.min(50, Number(newMarks) || 1));
+    const next = generatedQuestions.map((q) =>
+      q.id === qId ? { ...q, marks: val, answerKey: buildAnswerKeyHint({ ...q, marks: val }) } : q
+    );
+    syncPaperQuestions(next);
+  }
+
+  async function handleBuildBlueprint() {
+    if (!blueprintPrompt.trim()) return;
+    setFormError('');
+    setBlueprintInfo('');
+    setIsParsingBlueprint(true);
+    try {
+      const res = await api.parseBlueprint({
+        instruction: blueprintPrompt.trim(),
+        units: parsedUnits,
+      });
+      const bp = res.blueprint;
+      if (bp.subject) setSubject(bp.subject);
+      if (bp.difficulty) setDifficulty(bp.difficulty);
+      if (Array.isArray(bp.sections) && bp.sections.length > 0) {
+        setSectionsConfig((prev) =>
+          prev.map((sec) => {
+            const match = bp.sections.find((s) => s.name === sec.name);
+            if (match) {
+              return {
+                ...sec,
+                enabled: true,
+                questionCount: match.questionCount || sec.questionCount,
+                answerAny: match.answerAny || match.questionCount || sec.answerAny,
+                marksPerQuestion: match.marksPerQuestion || sec.marksPerQuestion,
+                questionType: match.questionType || sec.questionType,
+                withChoice: Boolean(match.withChoice),
+              };
+            }
+            return { ...sec, enabled: false };
+          })
+        );
+      }
+      setBlueprintInfo(
+        `✓ Blueprint ready (${bp.totalMarks} Marks, ${bp.difficulty}) via ${res.engine}. Review or edit below.`
+      );
+    } catch (err) {
+      setFormError(err.message || 'Could not parse blueprint.');
+    } finally {
+      setIsParsingBlueprint(false);
+    }
+  }
+
+  function handleUpdateSyllabusUnit(idx, newValue) {
+    if (!syllabusAnalysis) return;
+    const updated = syllabusAnalysis.unitDetails.map((u, i) =>
+      i === idx ? { ...u, unit: newValue } : u
+    );
+    setSyllabusAnalysis({ ...syllabusAnalysis, unitDetails: updated });
+    setTopic(updated.map((u) => u.unit).filter(Boolean).join(', '));
+  }
+
   async function markPaperAsUsed() {
     if (!activePaperId) return;
     try {
@@ -536,6 +695,9 @@ function App() {
       if (Array.isArray(res.units) && res.units.length > 0) {
         setTopic(res.units.join(', '));
       }
+      if (res.analysis) {
+        setSyllabusAnalysis(res.analysis);
+      }
       setUploadStatus(
         `✓ Imported ${res.units?.length || 0} unit(s) from "${res.fileName}"${
           res.subject ? ` for ${res.subject}` : ''
@@ -546,6 +708,27 @@ function App() {
     } finally {
       setIsUploadingSyllabus(false);
       event.target.value = '';
+    }
+  }
+
+  async function handleAnalyzeSyllabus() {
+    if (parsedUnits.length === 0) {
+      setFormError('Enter at least one syllabus unit or topic to analyze.');
+      return;
+    }
+    setFormError('');
+    setIsAnalyzingSyllabus(true);
+    try {
+      const res = await api.analyzeSyllabus({
+        subject: subject.trim(),
+        rawText: topic,
+        units: parsedUnits,
+      });
+      setSyllabusAnalysis(res.analysis);
+    } catch (err) {
+      setFormError(err.message || 'Could not analyze syllabus.');
+    } finally {
+      setIsAnalyzingSyllabus(false);
     }
   }
 
@@ -580,19 +763,26 @@ function App() {
   }
 
   function loadPaperFromHistory(paper) {
+    const setsObj = paper.sets || { A: paper.questions };
     setActivePaperId(paper.id);
     setActivePaperSections(paper.sections || []);
+    setPaperSets(setsObj);
+    setActiveSetLabel('A');
     setSubject(paper.subject);
     setTopic((paper.units || []).join(', '));
     setMarks(String(paper.totalMarks));
     setDuration(paper.duration);
     setTemplateId(paper.templateId);
     setCollegeName(paper.collegeName);
-    setGeneratedQuestions(paper.questions);
+    setDepartment(paper.department || '');
+    setSemester(paper.semester || '');
+    setPaperCode(paper.paperCode || '');
+    setExamDate(paper.examDate || '');
+    setGeneratedQuestions(setsObj.A || paper.questions);
     setSwappedSeenTexts(
-      paper.questions.flatMap((q) =>
-        q.alternative ? [q.text, q.alternative.text] : [q.text]
-      )
+      Object.values(setsObj)
+        .flat()
+        .flatMap((q) => (q.alternative ? [q.text, q.alternative.text] : [q.text]))
     );
     setEditingId(null);
     setFinalized(paper.status === 'finalized');
@@ -604,6 +794,82 @@ function App() {
 
   const unusedCount = questionBank.filter((q) => !q.used).length;
   const usedCount = questionBank.length - unusedCount;
+
+  const filteredBankQuestions = useMemo(() => {
+    const qText = bankSearch.trim().toLowerCase();
+    return questionBank.filter((q) => {
+      if (qText) {
+        const matches =
+          q.text.toLowerCase().includes(qText) ||
+          q.subject.toLowerCase().includes(qText) ||
+          q.unit.toLowerCase().includes(qText);
+        if (!matches) return false;
+      }
+      if (bankFilterDiff !== 'All' && q.difficulty !== bankFilterDiff) return false;
+      const qBloom = q.bloomLevel || inferBloomLevel(q.text, q.difficulty);
+      if (bankFilterBloom !== 'All' && qBloom !== bankFilterBloom) return false;
+      if (bankFilterStatus === 'Fresh' && q.used) return false;
+      if (bankFilterStatus === 'Used' && !q.used) return false;
+      return true;
+    });
+  }, [questionBank, bankSearch, bankFilterDiff, bankFilterBloom, bankFilterStatus]);
+
+  async function openAnalyticsModal() {
+    setShowAnalyticsModal(true);
+    try {
+      const data = await api.getAnalytics();
+      setAnalyticsData(data);
+    } catch {
+      // Fallback computed from local state
+      const bySubject = {};
+      const byDifficulty = { Easy: 0, Medium: 0, Hard: 0 };
+      const byBloom = {};
+      questionBank.forEach((q) => {
+        bySubject[q.subject] = (bySubject[q.subject] || 0) + 1;
+        if (byDifficulty[q.difficulty] !== undefined) byDifficulty[q.difficulty] += 1;
+        const b = q.bloomLevel || inferBloomLevel(q.text, q.difficulty);
+        byBloom[b] = (byBloom[b] || 0) + 1;
+      });
+      setAnalyticsData({
+        totalQuestions: questionBank.length,
+        freshQuestions: unusedCount,
+        usedQuestions: usedCount,
+        totalPapers: savedPapers.length,
+        finalizedPapers: savedPapers.filter((p) => p.status === 'finalized').length,
+        bySubject,
+        byDifficulty,
+        byBloom,
+      });
+    }
+  }
+
+  async function handleRoleLogin(email) {
+    try {
+      const res = await api.loginRole(email);
+      localStorage.setItem('papergen_auth_token', res.token);
+      localStorage.setItem('papergen_auth_user', JSON.stringify(res.user));
+      setCurrentUser(res.user);
+      setShowAuthModal(false);
+    } catch (err) {
+      setFormError(err.message || 'Sign in failed.');
+    }
+  }
+
+  function handleLogout() {
+    localStorage.removeItem('papergen_auth_token');
+    localStorage.removeItem('papergen_auth_user');
+    setCurrentUser(null);
+  }
+
+  async function handleRestoreVersion(paperId, version) {
+    try {
+      const res = await api.restorePaperVersion(paperId, version);
+      setSavedPapers((prev) => prev.map((p) => (p.id === paperId ? res.paper : p)));
+      loadPaperFromHistory(res.paper);
+    } catch (err) {
+      setFormError(err.message || 'Could not restore version.');
+    }
+  }
 
   return (
     <>
@@ -626,6 +892,20 @@ function App() {
             onClick={() => setShowHistoryModal(true)}
           >
             History ({savedPapers.length})
+          </button>
+          <button
+            type="button"
+            className="nav-link-btn"
+            onClick={openAnalyticsModal}
+          >
+            Analytics
+          </button>
+          <button
+            type="button"
+            className="nav-link-btn"
+            onClick={() => setShowAuthModal(true)}
+          >
+            {currentUser ? `${currentUser.role}: ${currentUser.name}` : 'Sign In'}
           </button>
         </div>
         <a href="#generator" className="nav-button">
@@ -760,20 +1040,44 @@ function App() {
 
           <div className="upload-box">
             <div className="upload-box-info">
-              <strong>Upload Syllabus or Topics (PDF, TXT, MD)</strong>
-              <span>Automatically extracts subject name and syllabus units into the form below.</span>
+              <strong>Upload Syllabus or Topics (PDF, DOCX, TXT, MD)</strong>
+              <span>Extracts subject, units, subtopics &amp; outcomes without inventing missing content.</span>
             </div>
             <label className="upload-btn">
               <input
                 type="file"
-                accept=".pdf,.txt,.md,.csv"
+                accept=".pdf,.docx,.txt,.md,.csv"
                 onChange={handleSyllabusUpload}
                 disabled={isUploadingSyllabus}
               />
-              {isUploadingSyllabus ? 'Parsing File...' : '📄 Upload Syllabus / PDF'}
+              {isUploadingSyllabus ? 'Parsing File...' : '📄 Upload Syllabus / DOCX / PDF'}
             </label>
           </div>
           {uploadStatus && <p className="upload-feedback">{uploadStatus}</p>}
+
+          <div className="blueprint-box">
+            <div className="upload-box-info">
+              <strong>AI Exam Blueprint Assistant</strong>
+              <span>Describe your exam in plain English to auto-configure an editable blueprint.</span>
+            </div>
+            <div className="blueprint-input-row">
+              <input
+                type="text"
+                placeholder='e.g. Create a 60-mark Physics paper covering all units with mixed difficulty'
+                value={blueprintPrompt}
+                onChange={(e) => setBlueprintPrompt(e.target.value)}
+              />
+              <button
+                type="button"
+                className="mini-btn primary"
+                onClick={handleBuildBlueprint}
+                disabled={isParsingBlueprint}
+              >
+                {isParsingBlueprint ? 'Building...' : '✦ Build Blueprint'}
+              </button>
+            </div>
+            {blueprintInfo && <p className="upload-feedback">{blueprintInfo}</p>}
+          </div>
 
           <form onSubmit={handleSubmit}>
             <div className="form-grid">
@@ -826,6 +1130,45 @@ function App() {
                   placeholder="Enter college name"
                 />
               </div>
+              <div className="form-group">
+                <label htmlFor="department">Department / Branch (Optional)</label>
+                <input
+                  id="department"
+                  type="text"
+                  value={department}
+                  onChange={(e) => setDepartment(e.target.value)}
+                  placeholder="e.g. Computer Science & Engineering"
+                />
+              </div>
+              <div className="form-group">
+                <label htmlFor="semester">Semester / Year (Optional)</label>
+                <input
+                  id="semester"
+                  type="text"
+                  value={semester}
+                  onChange={(e) => setSemester(e.target.value)}
+                  placeholder="e.g. B.Tech II Year - Sem I"
+                />
+              </div>
+              <div className="form-group">
+                <label htmlFor="paperCode">Paper Code (Optional)</label>
+                <input
+                  id="paperCode"
+                  type="text"
+                  value={paperCode}
+                  onChange={(e) => setPaperCode(e.target.value)}
+                  placeholder="e.g. PH201"
+                />
+              </div>
+              <div className="form-group">
+                <label htmlFor="examDate">Exam Date (Optional)</label>
+                <input
+                  id="examDate"
+                  type="date"
+                  value={examDate}
+                  onChange={(e) => setExamDate(e.target.value)}
+                />
+              </div>
               <div className="form-group full-width">
                 <label htmlFor="topic">
                   Syllabus Units / Topics (comma or newline separated — every unit is guaranteed to appear)
@@ -839,12 +1182,52 @@ function App() {
                   required
                 />
                 {parsedUnits.length > 0 && (
-                  <div className="unit-chips">
-                    {parsedUnits.map((u, idx) => (
-                      <span key={`${u}-${idx}`} className="unit-chip">
-                        Unit {idx + 1}: {u}
+                  <div className="unit-chips-row">
+                    <div className="unit-chips">
+                      {parsedUnits.map((u, idx) => (
+                        <span key={`${u}-${idx}`} className="unit-chip">
+                          Unit {idx + 1}: {u}
+                        </span>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={handleAnalyzeSyllabus}
+                      disabled={isAnalyzingSyllabus}
+                    >
+                      {isAnalyzingSyllabus ? 'Analyzing...' : '✦ Analyze Syllabus'}
+                    </button>
+                  </div>
+                )}
+                {syllabusAnalysis && syllabusAnalysis.unitDetails?.length > 0 && (
+                  <div className="syllabus-intel-card">
+                    <div className="syllabus-intel-header">
+                      <strong>Smart Syllabus Intelligence</strong>
+                      <span>
+                        {syllabusAnalysis.totalUnits} Units · Recommended Difficulty:{' '}
+                        {syllabusAnalysis.recommendedDifficulty}
                       </span>
-                    ))}
+                    </div>
+                    <div className="syllabus-intel-grid">
+                      {syllabusAnalysis.unitDetails.map((u, idx) => (
+                        <div key={`${u.co}-${idx}`} className="syllabus-intel-item">
+                          <div className="intel-top">
+                            <input
+                              type="text"
+                              className="intel-edit-input"
+                              value={u.unit}
+                              onChange={(e) => handleUpdateSyllabusUnit(idx, e.target.value)}
+                              aria-label={`Edit ${u.co} unit title`}
+                            />
+                            <span className="tag source">{u.weightagePct}%</span>
+                          </div>
+                          <div className="intel-meta">
+                            {u.co} · Bloom: {u.suggestedBloom} · Topics: {u.subtopics.join(', ')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -951,6 +1334,22 @@ function App() {
                               }
                             />
                           </label>
+                          <label>
+                            <span>Type</span>
+                            <select
+                              disabled={!sec.enabled}
+                              value={sec.questionType || 'Short Answer'}
+                              onChange={(e) =>
+                                updateSection(sec.name, { questionType: e.target.value })
+                              }
+                            >
+                              {QUESTION_TYPES.map((qt) => (
+                                <option key={qt} value={qt}>
+                                  {qt}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
                           <label className="choice-toggle">
                             <input
                               type="checkbox"
@@ -978,6 +1377,18 @@ function App() {
                 <input id="marks" type="text" value={`${computedTotalMarks} Marks`} readOnly />
               </div>
               <div className="form-group">
+                <label htmlFor="setCount">Question Paper Sets</label>
+                <select
+                  id="setCount"
+                  value={setCount}
+                  onChange={(e) => setSetCount(Number(e.target.value))}
+                >
+                  <option value={1}>Single Paper (Set A)</option>
+                  <option value={2}>2 Sets (Set A &amp; Set B)</option>
+                  <option value={3}>3 Sets (Set A, B &amp; C)</option>
+                </select>
+              </div>
+              <div className="form-group">
                 <label htmlFor="duration">Exam Duration</label>
                 <select
                   id="duration"
@@ -988,6 +1399,18 @@ function App() {
                   <option value="2 hours">2 Hours</option>
                   <option value="3 hours">3 Hours</option>
                 </select>
+              </div>
+              <div className="form-group full-width">
+                <label htmlFor="teacherInstructions">
+                  Teacher Instructions for AI Generation (Optional)
+                </label>
+                <input
+                  id="teacherInstructions"
+                  type="text"
+                  value={teacherInstructions}
+                  onChange={(e) => setTeacherInstructions(e.target.value)}
+                  placeholder="e.g. Focus on numerical applications and avoid repetitive theory definitions"
+                />
               </div>
             </div>
 
@@ -1049,12 +1472,17 @@ function App() {
                 disabled={!paperStats?.allApproved}
                 title={
                   paperStats?.allApproved
-                    ? 'Download as Word (.doc)'
+                    ? 'Download as Word (.docx)'
                     : 'Approve all questions first to enable export'
                 }
                 onClick={() =>
-                  exportPaperToWord({
+                  exportPaperToDocx({
                     collegeName,
+                    department,
+                    semester,
+                    paperCode,
+                    examDate,
+                    setLabel: Object.keys(paperSets).length > 1 ? activeSetLabel : '',
                     examTitle: activeTemplate.examTitle,
                     subject,
                     duration,
@@ -1065,8 +1493,44 @@ function App() {
                   })
                 }
               >
-                Export Word (.doc)
+                Export DOCX (.docx)
               </button>
+            </div>
+          </div>
+
+          <div className="studio-bar no-print">
+            {Object.keys(paperSets).length > 1 && (
+              <div className="set-tabs">
+                <span>Paper Sets:</span>
+                {Object.keys(paperSets).map((label) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className={`set-tab ${activeSetLabel === label ? 'active' : ''}`}
+                    onClick={() => handleSelectSet(label)}
+                  >
+                    Set {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="studio-toggles">
+              <label className="choice-toggle">
+                <input
+                  type="checkbox"
+                  checked={showAnswerKey}
+                  onChange={(e) => setShowAnswerKey(e.target.checked)}
+                />
+                <span>Show Answer Key / Rubric</span>
+              </label>
+              <label className="choice-toggle">
+                <input
+                  type="checkbox"
+                  checked={showPrintTags}
+                  onChange={(e) => setShowPrintTags(e.target.checked)}
+                />
+                <span>Include CO &amp; Bloom Tags in Print</span>
+              </label>
             </div>
           </div>
 
@@ -1081,6 +1545,19 @@ function App() {
               <span className="badge ok">
                 ✓ Max Question Similarity: {paperStats.maxSimilarityPct}% (No Repeats)
               </span>
+              <span className="badge ok" title={`Bloom levels: ${paperStats.bloomList}`}>
+                ✓ Bloom&apos;s Coverage: {paperStats.bloomCount} Levels ({paperStats.bloomList})
+              </span>
+              <span
+                className={`badge ${paperStats.qualityScore >= 85 ? 'ok' : 'pending'}`}
+                title={
+                  paperStats.qualityWarnings.length > 0
+                    ? paperStats.qualityWarnings.join(' | ')
+                    : 'All quality checks passed'
+                }
+              >
+                {paperStats.qualityScore >= 85 ? '✓' : '!'} Quality Score: {paperStats.qualityScore}%
+              </span>
               <span className={`badge ${paperStats.allApproved ? 'ok' : 'pending'}`}>
                 {paperStats.allApproved
                   ? '✓ Teacher Review Complete — Ready to Export'
@@ -1089,16 +1566,43 @@ function App() {
             </div>
           )}
 
+          {setComparison && (
+            <div className="comparison-strip no-print">
+              <strong>Set Comparison Report:</strong>
+              {setComparison.map((c) => (
+                <span key={c.set} className="tag">
+                  Set {c.set}: {c.questionCount}Q · {c.totalMarks}M · {c.uniqueUnits} Units ·{' '}
+                  {c.bloomLevels} Bloom · {c.overlapWithSetA}% overlap
+                </span>
+              ))}
+            </div>
+          )}
+
           <div className="paper-sheet">
             <div className="paper-header">
               <h3>{collegeName || 'INSTITUTION NAME'}</h3>
-              <p className="paper-exam-title">{activeTemplate.examTitle}</p>
+              {(department || semester) && (
+                <p className="paper-submeta">
+                  {[department, semester].filter(Boolean).join(' • ')}
+                </p>
+              )}
+              <p className="paper-exam-title">
+                {activeTemplate.examTitle}
+                {Object.keys(paperSets).length > 1 ? ` — SET ${activeSetLabel}` : ''}
+              </p>
               <p className="paper-subject">
                 <strong>Subject:</strong> {subject}
+                {paperCode && (
+                  <>
+                    {' '}
+                    &nbsp;|&nbsp; <strong>Paper Code:</strong> {paperCode}
+                  </>
+                )}
               </p>
               <div className="paper-meta">
                 <span>
                   <strong>Duration:</strong> {duration}
+                  {examDate && ` | Date: ${examDate}`}
                 </span>
                 <span>
                   <strong>Max. Marks:</strong> {paperStats?.total}
@@ -1162,11 +1666,41 @@ function App() {
                                 {q.text}
                               </p>
                             )}
-                            <div className="q-tags no-print">
+                            <div className={`q-tags ${showPrintTags ? '' : 'no-print'}`}>
                               <span className="tag">{q.unit}</span>
                               <span className="tag">{q.difficulty}</span>
-                              <span className="tag source">{q.source}</span>
+                              <span className="tag bloom">
+                                {q.bloomLevel || inferBloomLevel(q.text, q.difficulty)}
+                              </span>
+                              {q.co && <span className="tag">{q.co}</span>}
+                              <span className="tag source no-print">{q.source}</span>
+                              {(() => {
+                                const qa = auditQuestionQuality(q);
+                                const cls =
+                                  qa.status === 'Passed'
+                                    ? 'quality-pass'
+                                    : qa.status === 'Failed'
+                                      ? 'quality-fail'
+                                      : 'quality-warn';
+                                return (
+                                  <span
+                                    className={`tag ${cls} no-print`}
+                                    title={
+                                      qa.issues.length > 0
+                                        ? `${qa.issues.join(' ')} (Advisory check only)`
+                                        : 'Advisory quality check passed'
+                                    }
+                                  >
+                                    {qa.status} ({qa.score}%)
+                                  </span>
+                                );
+                              })()}
                             </div>
+                            {showAnswerKey && (
+                              <div className="answer-key-box">
+                                <strong>Marking Key:</strong> {buildAnswerKeyHint(q)}
+                              </div>
+                            )}
 
                             {q.alternative && (
                               <div className="q-choice-block">
@@ -1230,7 +1764,19 @@ function App() {
                               </div>
                             )}
                           </div>
-                          <span className="q-marks">[{q.marks} M]</span>
+                          <span className="q-marks">
+                            [
+                            <input
+                              type="number"
+                              className="q-marks-input no-print"
+                              min="1"
+                              max="50"
+                              value={q.marks}
+                              onChange={(e) => handleChangeQuestionMarks(q.id, e.target.value)}
+                              aria-label="Question marks"
+                            />
+                            <span className="print-only-marks">{q.marks}</span> M]
+                          </span>
                         </div>
 
                         <div className="q-controls no-print">
@@ -1242,6 +1788,22 @@ function App() {
                             />
                             <span>{q.reviewed ? 'Approved' : 'Approve'}</span>
                           </label>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => handleMoveQuestion(q.id, 'up')}
+                            title="Move question up"
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => handleMoveQuestion(q.id, 'down')}
+                            title="Move question down"
+                          >
+                            ↓
+                          </button>
                           <button
                             type="button"
                             className="mini-btn"
@@ -1268,7 +1830,7 @@ function App() {
                             className="mini-btn"
                             onClick={() => handleSwapQuestion(q)}
                           >
-                            ↻ Swap
+                            ↻ Reject / Swap
                           </button>
                         </div>
                     </div>
@@ -1334,6 +1896,16 @@ function App() {
                 <option>Medium</option>
                 <option>Hard</option>
               </select>
+              <select
+                value={newBankQ.bloomLevel}
+                onChange={(e) => setNewBankQ({ ...newBankQ, bloomLevel: e.target.value })}
+              >
+                {BLOOM_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+              </select>
               <input
                 className="bank-q-input"
                 type="text"
@@ -1366,8 +1938,45 @@ function App() {
               </label>
             </div>
 
+            <div className="bank-filter-bar">
+              <input
+                type="text"
+                placeholder="Search questions, subject, or unit..."
+                value={bankSearch}
+                onChange={(e) => setBankSearch(e.target.value)}
+              />
+              <select
+                value={bankFilterDiff}
+                onChange={(e) => setBankFilterDiff(e.target.value)}
+              >
+                <option value="All">All Difficulties</option>
+                <option value="Easy">Easy</option>
+                <option value="Medium">Medium</option>
+                <option value="Hard">Hard</option>
+              </select>
+              <select
+                value={bankFilterBloom}
+                onChange={(e) => setBankFilterBloom(e.target.value)}
+              >
+                <option value="All">All Bloom Levels</option>
+                {BLOOM_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={bankFilterStatus}
+                onChange={(e) => setBankFilterStatus(e.target.value)}
+              >
+                <option value="All">All Status</option>
+                <option value="Fresh">Fresh Only</option>
+                <option value="Used">Used Only</option>
+              </select>
+            </div>
+
             <div className="bank-list">
-              {questionBank.map((q) => (
+              {filteredBankQuestions.map((q) => (
                 <div key={q.id} className={`bank-item ${q.used ? 'used' : ''}`}>
                   <div>
                     <p>{q.text}</p>
@@ -1376,6 +1985,9 @@ function App() {
                       <span className="tag">{q.unit}</span>
                       <span className="tag">{q.marks}M</span>
                       <span className="tag">{q.difficulty}</span>
+                      <span className="tag bloom">
+                        {q.bloomLevel || inferBloomLevel(q.text, q.difficulty)}
+                      </span>
                     </div>
                   </div>
                   <div className="bank-item-actions">
@@ -1392,6 +2004,9 @@ function App() {
                   </div>
                 </div>
               ))}
+              {filteredBankQuestions.length === 0 && (
+                <p className="empty-state">No questions match your current filters.</p>
+              )}
             </div>
           </div>
         </div>
@@ -1425,10 +2040,27 @@ function App() {
                       <div className="q-tags">
                         <span className="tag">{paper.collegeName}</span>
                         <span className="tag">{paper.questions.length} questions</span>
+                        {paper.version && <span className="tag source">v{paper.version}</span>}
                         <span className="tag">
                           {new Date(paper.createdAt).toLocaleString()}
                         </span>
                       </div>
+                      {Array.isArray(paper.versions) && paper.versions.length > 1 && (
+                        <div className="version-pills">
+                          <span>Versions:</span>
+                          {paper.versions.slice(0, 4).map((v) => (
+                            <button
+                              key={v.version}
+                              type="button"
+                              className="mini-btn"
+                              onClick={() => handleRestoreVersion(paper.id, v.version)}
+                              title={`${v.note} (${new Date(v.savedAt).toLocaleTimeString()})`}
+                            >
+                              Restore v{v.version}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <div className="bank-item-actions">
                       <span
@@ -1448,6 +2080,150 @@ function App() {
                     </div>
                   </div>
                 ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showAnalyticsModal && analyticsData && (
+        <div className="modal-backdrop no-print" onClick={() => setShowAnalyticsModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3>Academic Analytics Dashboard</h3>
+                <p>Live overview of question bank health, Bloom&apos;s distribution, and paper output.</p>
+              </div>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setShowAnalyticsModal(false)}
+              >
+                ✕ Close
+              </button>
+            </div>
+
+            <div className="analytics-kpis">
+              <div className="kpi-card">
+                <span>Total Bank Questions</span>
+                <strong>{analyticsData.totalQuestions}</strong>
+              </div>
+              <div className="kpi-card">
+                <span>Fresh / Unused</span>
+                <strong>{analyticsData.freshQuestions}</strong>
+              </div>
+              <div className="kpi-card">
+                <span>Papers Generated</span>
+                <strong>{analyticsData.totalPapers}</strong>
+              </div>
+              <div className="kpi-card">
+                <span>Finalized Papers</span>
+                <strong>{analyticsData.finalizedPapers}</strong>
+              </div>
+              <div className="kpi-card">
+                <span>Duplicates Blocked</span>
+                <strong>{analyticsData.duplicatesBlocked ?? 0}</strong>
+              </div>
+              <div className="kpi-card">
+                <span>Approval Rate</span>
+                <strong>
+                  {analyticsData.approvalStats?.total
+                    ? `${Math.round(
+                        (analyticsData.approvalStats.approved /
+                          analyticsData.approvalStats.total) *
+                          100
+                      )}%`
+                    : '0%'}
+                </strong>
+              </div>
+            </div>
+
+            <div className="analytics-grid">
+              <div className="analytics-panel">
+                <h4>Bloom&apos;s Taxonomy Distribution</h4>
+                {Object.entries(analyticsData.byBloom || {}).map(([lvl, count]) => {
+                  const pct = analyticsData.totalQuestions
+                    ? Math.round((count / analyticsData.totalQuestions) * 100)
+                    : 0;
+                  return (
+                    <div key={lvl} className="bar-row">
+                      <span>{lvl}</span>
+                      <div className="bar-track">
+                        <div className="bar-fill bloom" style={{ width: `${pct}%` }}></div>
+                      </div>
+                      <strong>{count}</strong>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="analytics-panel">
+                <h4>Difficulty &amp; Subject Breakdown</h4>
+                {Object.entries(analyticsData.byDifficulty || {}).map(([diff, count]) => {
+                  const pct = analyticsData.totalQuestions
+                    ? Math.round((count / analyticsData.totalQuestions) * 100)
+                    : 0;
+                  return (
+                    <div key={diff} className="bar-row">
+                      <span>{diff}</span>
+                      <div className="bar-track">
+                        <div className="bar-fill" style={{ width: `${pct}%` }}></div>
+                      </div>
+                      <strong>{count}</strong>
+                    </div>
+                  );
+                })}
+                <div className="subject-pills">
+                  {Object.entries(analyticsData.bySubject || {}).map(([subj, count]) => (
+                    <span key={subj} className="tag">
+                      {subj}: {count}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showAuthModal && (
+        <div className="modal-backdrop no-print" onClick={() => setShowAuthModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3>Role-Based Access</h3>
+                <p>Select a role to sign in with an HMAC-signed session token.</p>
+              </div>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setShowAuthModal(false)}
+              >
+                ✕ Close
+              </button>
+            </div>
+            <div className="bank-list">
+              {authRoles.map((u) => (
+                <div key={u.id} className="bank-item">
+                  <div>
+                    <strong>{u.name}</strong> ({u.role})
+                    <div className="q-tags">
+                      <span className="tag">{u.email}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="mini-btn primary"
+                    onClick={() => handleRoleLogin(u.email)}
+                  >
+                    {currentUser?.email === u.email ? 'Active' : `Sign in as ${u.role}`}
+                  </button>
+                </div>
+              ))}
+              {currentUser && (
+                <button type="button" className="secondary-button" onClick={handleLogout}>
+                  Sign Out ({currentUser.name})
+                </button>
               )}
             </div>
           </div>

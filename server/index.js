@@ -8,12 +8,23 @@ import {
   PAPER_TEMPLATES,
   computeSimilarity,
   generateBalancedPaper,
+  generatePaperSets,
   generateUniqueSwapQuestion,
+  inferBloomLevel,
 } from '../src/data/questionBank.js';
 import { readDb, writeDb } from './storage.js';
-import { aiGenerateQuestion, aiRephraseQuestion, isGeminiConfigured } from './ai.js';
 import {
+  aiExtractSyllabus,
+  aiGenerateQuestion,
+  aiParseBlueprint,
+  aiRephraseQuestion,
+  isGeminiConfigured,
+} from './ai.js';
+import { authenticateDemoUser, listDemoRoles, verifyToken } from './auth.js';
+import {
+  analyzeSyllabusIntelligence,
   extractTextFromUpload,
+  parseBlueprintFromText,
   parseQuestionsFromUpload,
   parseSyllabusText,
 } from './uploadParser.js';
@@ -29,6 +40,47 @@ const upload = multer({
 });
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
+
+// Security headers & lightweight rate limiting
+const rateBucket = new Map();
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const ip = req.ip || 'local';
+  const now = Date.now();
+  const entry = rateBucket.get(ip) || { count: 0, resetAt: now + 60_000 };
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + 60_000;
+  }
+  entry.count += 1;
+  rateBucket.set(ip, entry);
+  if (entry.count > 180) {
+    return res.status(429).json({ error: 'Too many requests. Please slow down.' });
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    req.user = verifyToken(authHeader.slice(7));
+  }
+  return next();
+});
+
+// Role-based auth endpoints
+app.get('/api/auth/roles', (_req, res) => {
+  res.json({ roles: listDemoRoles() });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { email } = req.body || {};
+  const result = authenticateDemoUser(email);
+  if (!result) {
+    return res.status(401).json({ error: 'Invalid account email.' });
+  }
+  return res.json(result);
+});
 
 // Health & capabilities
 app.get('/api/health', (_req, res) => {
@@ -55,7 +107,7 @@ app.get('/api/questions', (req, res) => {
 
 // Add question to bank with similarity check
 app.post('/api/questions', (req, res) => {
-  const { subject, unit, marks, difficulty, text } = req.body || {};
+  const { subject, unit, marks, difficulty, text, bloomLevel } = req.body || {};
   if (!subject?.trim() || !unit?.trim() || !text?.trim()) {
     return res.status(400).json({ error: 'Subject, unit, and question text are required.' });
   }
@@ -75,17 +127,21 @@ app.post('/api/questions', (req, res) => {
   }
 
   if (highestSim >= 0.75) {
+    db.stats.duplicatesBlocked = (db.stats.duplicatesBlocked || 0) + 1;
+    writeDb(db);
     return res.status(409).json({
       error: `Too similar (${Math.round(highestSim * 100)}%) to an existing question: "${similarTo}"`,
     });
   }
 
+  const diff = difficulty || 'Medium';
   const newQuestion = {
     id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     subject: subject.trim(),
     unit: unit.trim(),
     marks: Number(marks) || 2,
-    difficulty: difficulty || 'Medium',
+    difficulty: diff,
+    bloomLevel: bloomLevel || inferBloomLevel(cleanText, diff),
     text: cleanText,
     used: false,
     createdAt: new Date().toISOString(),
@@ -120,11 +176,37 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
 
     if (mode === 'syllabus') {
       const parsed = parseSyllabusText(text, req.file.originalname);
+      const aiSyllabus = await aiExtractSyllabus(text);
+      if (aiSyllabus && Array.isArray(aiSyllabus.units) && aiSyllabus.units.length > 0) {
+        const extractedNames = aiSyllabus.units.map((u) => u.unit).filter(Boolean);
+        return res.json({
+          mode: 'syllabus',
+          fileName: req.file.originalname,
+          subject: aiSyllabus.subject || parsed.subject,
+          units: extractedNames,
+          analysis: {
+            subject: aiSyllabus.subject || parsed.subject,
+            totalUnits: aiSyllabus.units.length,
+            recommendedDifficulty: aiSyllabus.units.length >= 4 ? 'Mixed' : 'Medium',
+            unitDetails: aiSyllabus.units.map((u, idx) => ({
+              unit: u.unit,
+              co: `CO${(idx % 6) + 1}`,
+              weightagePct: Math.floor(100 / aiSyllabus.units.length),
+              suggestedBloom: ['Remember / Understand', 'Apply', 'Analyze', 'Evaluate / Create'][idx % 4],
+              subtopics: u.subtopics || [],
+              learningOutcomes: u.learningOutcomes || [],
+            })),
+          },
+          engine: 'gemini-api',
+        });
+      }
       return res.json({
         mode: 'syllabus',
         fileName: req.file.originalname,
         subject: parsed.subject,
         units: parsed.units,
+        analysis: parsed.analysis,
+        engine: 'rule-parser',
       });
     }
 
@@ -152,6 +234,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
       const newQ = {
         id: `up-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         ...item,
+        bloomLevel: item.bloomLevel || inferBloomLevel(item.text, item.difficulty),
         used: false,
         createdAt: new Date().toISOString(),
       };
@@ -159,7 +242,8 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
       added.push(newQ);
     }
 
-    if (added.length > 0) {
+    if (added.length > 0 || skippedDuplicates > 0) {
+      db.stats.duplicatesBlocked = (db.stats.duplicatesBlocked || 0) + skippedDuplicates;
       writeDb(db);
     }
 
@@ -187,16 +271,51 @@ app.delete('/api/questions/:id', (req, res) => {
   return res.json({ deleted: true, id: req.params.id });
 });
 
+// Analyze typed/pasted syllabus text or units
+app.post('/api/syllabus/analyze', (req, res) => {
+  const { subject = '', rawText = '', units = [] } = req.body || {};
+  const analysis = analyzeSyllabusIntelligence(rawText, units, subject.trim());
+  return res.json({ analysis });
+});
+
+// Natural-language Exam Blueprint Assistant
+app.post('/api/blueprint/parse', async (req, res) => {
+  const { instruction = '', units = [] } = req.body || {};
+  if (!String(instruction).trim()) {
+    return res.status(400).json({ error: 'Please enter a blueprint instruction.' });
+  }
+  const aiResult = await aiParseBlueprint(instruction, units);
+  if (aiResult) {
+    return res.json(aiResult);
+  }
+  const blueprint = parseBlueprintFromText(instruction, units);
+  return res.json({ blueprint, engine: 'rule-parser' });
+});
+
 // List saved papers
 app.get('/api/papers', (_req, res) => {
   const db = readDb();
   res.json({ papers: db.papers });
 });
 
-// Generate a balanced paper & save as draft
+// Generate a balanced paper (1, 2, or 3 sets: A, B, C) & save as draft
 app.post('/api/papers/generate', async (req, res) => {
-  const { subject, units, difficulty, totalMarks, templateId, collegeName, duration, sections } =
-    req.body || {};
+  const {
+    subject,
+    units,
+    difficulty,
+    totalMarks,
+    templateId,
+    collegeName,
+    department = '',
+    semester = '',
+    paperCode = '',
+    examDate = '',
+    duration,
+    sections,
+    setCount = 1,
+    teacherInstructions = '',
+  } = req.body || {};
 
   if (!subject?.trim() || !Array.isArray(units) || units.length === 0) {
     return res.status(400).json({ error: 'Subject and at least one unit are required.' });
@@ -234,7 +353,8 @@ app.post('/api/papers/generate', async (req, res) => {
         )
       : Number(totalMarks) || 50;
 
-  const questions = generateBalancedPaper({
+  const sets = generatePaperSets({
+    setCount,
     subject: subject.trim(),
     units,
     difficulty: difficulty || 'Mixed',
@@ -246,20 +366,49 @@ app.post('/api/papers/generate', async (req, res) => {
 
   // Optionally upgrade synthetic questions via Gemini when GEMINI_API_KEY is set
   if (isGeminiConfigured()) {
-    for (let i = 0; i < questions.length; i += 1) {
-      if (questions[i].source === 'AI Generated') {
-        const aiResult = await aiGenerateQuestion({
-          subject: subject.trim(),
-          unit: questions[i].unit,
-          marks: questions[i].marks,
-          difficulty: questions[i].difficulty,
-        });
-        if (aiResult) {
-          questions[i].text = aiResult.text;
-          questions[i].source = 'Gemini AI';
+    for (const setKey of Object.keys(sets)) {
+      const list = sets[setKey];
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].source === 'AI Generated') {
+          const secMeta = normalizedSections.find((s) => s.name === list[i].section);
+          const aiResult = await aiGenerateQuestion({
+            subject: subject.trim(),
+            unit: list[i].unit,
+            marks: list[i].marks,
+            difficulty: list[i].difficulty,
+            questionType: secMeta?.questionType || 'Descriptive',
+            bloomLevel: list[i].bloomLevel,
+            teacherInstructions,
+          });
+          if (aiResult) {
+            list[i].text = aiResult.text;
+            if (aiResult.answerKey) list[i].answerKey = aiResult.answerKey;
+            list[i].source = 'Gemini AI';
+          }
         }
       }
     }
+  }
+
+  // Compute Set Comparison Report when multiple sets exist
+  let setComparison = null;
+  const setKeys = Object.keys(sets);
+  if (setKeys.length > 1) {
+    const setsA = new Set(sets.A.map((q) => q.text));
+    const perSet = setKeys.map((k) => {
+      const list = sets[k];
+      const overlapWithA =
+        k === 'A' ? list.length : list.filter((q) => setsA.has(q.text)).length;
+      return {
+        set: k,
+        questionCount: list.length,
+        totalMarks: computedTotal,
+        uniqueUnits: new Set(list.map((q) => q.unit)).size,
+        bloomLevels: new Set(list.map((q) => q.bloomLevel)).size,
+        overlapWithSetA: k === 'A' ? 0 : Math.round((overlapWithA / Math.max(1, list.length)) * 100),
+      };
+    });
+    setComparison = perSet;
   }
 
   const paper = {
@@ -273,8 +422,24 @@ app.post('/api/papers/generate', async (req, res) => {
     templateId: template.id,
     examTitle: template.examTitle,
     collegeName: collegeName?.trim() || template.defaultCollege,
+    department: String(department).trim(),
+    semester: String(semester).trim(),
+    paperCode: String(paperCode).trim(),
+    examDate: String(examDate).trim(),
     instructions: template.instructions,
-    questions,
+    questions: sets.A,
+    sets,
+    setComparison,
+    teacherInstructions: String(teacherInstructions).trim(),
+    version: 1,
+    versions: [
+      {
+        version: 1,
+        note: 'Initial generation',
+        savedAt: new Date().toISOString(),
+        questions: sets.A,
+      },
+    ],
     status: 'draft',
     createdAt: new Date().toISOString(),
   };
@@ -291,7 +456,7 @@ app.post('/api/papers/generate', async (req, res) => {
   });
 });
 
-// Update draft paper (teacher edits / approvals / swaps)
+// Update draft paper (teacher edits / approvals / swaps) & record version snapshot
 app.patch('/api/papers/:id', (req, res) => {
   const db = readDb();
   const idx = db.papers.findIndex((p) => p.id === req.params.id);
@@ -299,9 +464,24 @@ app.patch('/api/papers/:id', (req, res) => {
     return res.status(404).json({ error: 'Paper not found.' });
   }
 
-  const { questions, collegeName } = req.body || {};
+  const { questions, collegeName, setLabel = 'A', versionNote } = req.body || {};
   if (Array.isArray(questions)) {
-    db.papers[idx].questions = questions;
+    if (db.papers[idx].sets && db.papers[idx].sets[setLabel]) {
+      db.papers[idx].sets[setLabel] = questions;
+    }
+    if (setLabel === 'A' || !db.papers[idx].sets) {
+      db.papers[idx].questions = questions;
+    }
+    const nextVersion = (db.papers[idx].version || 1) + 1;
+    db.papers[idx].version = nextVersion;
+    const history = Array.isArray(db.papers[idx].versions) ? db.papers[idx].versions : [];
+    history.unshift({
+      version: nextVersion,
+      note: versionNote || `Updated Set ${setLabel}`,
+      savedAt: new Date().toISOString(),
+      questions: JSON.parse(JSON.stringify(questions)),
+    });
+    db.papers[idx].versions = history.slice(0, 10);
   }
   if (typeof collegeName === 'string' && collegeName.trim()) {
     db.papers[idx].collegeName = collegeName.trim();
@@ -312,6 +492,78 @@ app.patch('/api/papers/:id', (req, res) => {
   return res.json({ paper: db.papers[idx] });
 });
 
+// Restore a previous paper version
+app.post('/api/papers/:id/restore', (req, res) => {
+  const db = readDb();
+  const paper = db.papers.find((p) => p.id === req.params.id);
+  if (!paper) {
+    return res.status(404).json({ error: 'Paper not found.' });
+  }
+  const { version } = req.body || {};
+  const snapshot = (paper.versions || []).find((v) => v.version === Number(version));
+  if (!snapshot) {
+    return res.status(404).json({ error: 'Version not found.' });
+  }
+  const restoredQuestions = JSON.parse(JSON.stringify(snapshot.questions));
+  paper.questions = restoredQuestions;
+  if (paper.sets) paper.sets.A = restoredQuestions;
+  const nextVersion = (paper.version || 1) + 1;
+  paper.version = nextVersion;
+  paper.versions.unshift({
+    version: nextVersion,
+    note: `Restored from v${snapshot.version}`,
+    savedAt: new Date().toISOString(),
+    questions: restoredQuestions,
+  });
+  paper.versions = paper.versions.slice(0, 10);
+  writeDb(db);
+  return res.json({ paper });
+});
+
+// Academic Analytics summary (100% real data from db.json)
+app.get('/api/analytics', (_req, res) => {
+  const db = readDb();
+  const bank = db.questionBank;
+  const papers = db.papers;
+
+  const bySubject = {};
+  const byDifficulty = { Easy: 0, Medium: 0, Hard: 0 };
+  const byBloom = {};
+
+  for (const q of bank) {
+    bySubject[q.subject] = (bySubject[q.subject] || 0) + 1;
+    if (byDifficulty[q.difficulty] !== undefined) byDifficulty[q.difficulty] += 1;
+    const bloom = q.bloomLevel || inferBloomLevel(q.text, q.difficulty);
+    byBloom[bloom] = (byBloom[bloom] || 0) + 1;
+  }
+
+  let totalPaperQuestions = 0;
+  let approvedPaperQuestions = 0;
+  for (const p of papers) {
+    for (const q of p.questions || []) {
+      totalPaperQuestions += 1;
+      if (q.reviewed) approvedPaperQuestions += 1;
+    }
+  }
+
+  res.json({
+    totalQuestions: bank.length,
+    freshQuestions: bank.filter((q) => !q.used).length,
+    usedQuestions: bank.filter((q) => q.used).length,
+    duplicatesBlocked: db.stats?.duplicatesBlocked || 0,
+    totalPapers: papers.length,
+    finalizedPapers: papers.filter((p) => p.status === 'finalized').length,
+    approvalStats: {
+      approved: approvedPaperQuestions,
+      pending: Math.max(0, totalPaperQuestions - approvedPaperQuestions),
+      total: totalPaperQuestions,
+    },
+    bySubject,
+    byDifficulty,
+    byBloom,
+  });
+});
+
 // Swap a question (or its internal choice alternative) with a guaranteed different, non-repeating question
 app.post('/api/papers/:id/swap', async (req, res) => {
   const db = readDb();
@@ -320,15 +572,16 @@ app.post('/api/papers/:id/swap', async (req, res) => {
     return res.status(404).json({ error: 'Paper not found.' });
   }
 
-  const { questionId, seenTexts = [], isAlternative = false } = req.body || {};
-  const qIndex = paper.questions.findIndex((q) => q.id === questionId);
+  const { questionId, seenTexts = [], isAlternative = false, setLabel = 'A' } = req.body || {};
+  const targetList = (paper.sets && paper.sets[setLabel]) || paper.questions;
+  const qIndex = targetList.findIndex((q) => q.id === questionId);
   if (qIndex === -1) {
     return res.status(404).json({ error: 'Question not found in paper.' });
   }
 
-  const mainQ = paper.questions[qIndex];
+  const mainQ = targetList[qIndex];
   const target = isAlternative && mainQ.alternative ? mainQ.alternative : mainQ;
-  const allPaperTexts = paper.questions.flatMap((q) =>
+  const allPaperTexts = targetList.flatMap((q) =>
     q.alternative ? [q.text, q.alternative.text] : [q.text]
   );
   const allSeen = [
@@ -363,22 +616,25 @@ app.post('/api/papers/:id/swap', async (req, res) => {
 
   paper.swappedHistory = [...new Set([...(paper.swappedHistory || []), target.text])];
   if (isAlternative && mainQ.alternative) {
-    paper.questions[qIndex] = {
+    targetList[qIndex] = {
       ...mainQ,
       reviewed: false,
       alternative: { ...replacement, source: replacement.source.replace(' (Swapped)', ' (Choice)') },
     };
   } else {
-    paper.questions[qIndex] = {
+    targetList[qIndex] = {
       ...replacement,
       alternative: mainQ.alternative,
     };
+  }
+  if (setLabel === 'A' || !paper.sets) {
+    paper.questions = targetList;
   }
   writeDb(db);
 
   return res.json({
     paper,
-    question: isAlternative ? paper.questions[qIndex].alternative : paper.questions[qIndex],
+    question: isAlternative ? targetList[qIndex].alternative : targetList[qIndex],
   });
 });
 
@@ -390,13 +646,14 @@ app.post('/api/papers/:id/rephrase', async (req, res) => {
     return res.status(404).json({ error: 'Paper not found.' });
   }
 
-  const { questionId, isAlternative = false } = req.body || {};
-  const qIndex = paper.questions.findIndex((q) => q.id === questionId);
+  const { questionId, isAlternative = false, setLabel = 'A' } = req.body || {};
+  const targetList = (paper.sets && paper.sets[setLabel]) || paper.questions;
+  const qIndex = targetList.findIndex((q) => q.id === questionId);
   if (qIndex === -1) {
     return res.status(404).json({ error: 'Question not found in paper.' });
   }
 
-  const mainQ = paper.questions[qIndex];
+  const mainQ = targetList[qIndex];
   const target = isAlternative && mainQ.alternative ? mainQ.alternative : mainQ;
   const rephrased = await aiRephraseQuestion({
     text: target.text,
@@ -407,29 +664,34 @@ app.post('/api/papers/:id/rephrase', async (req, res) => {
   });
 
   if (isAlternative && mainQ.alternative) {
-    paper.questions[qIndex] = {
+    targetList[qIndex] = {
       ...mainQ,
       reviewed: false,
       alternative: {
         ...mainQ.alternative,
         text: rephrased.text,
+        bloomLevel: inferBloomLevel(rephrased.text, mainQ.alternative.difficulty),
         source: rephrased.engine === 'gemini-api' ? 'Gemini Rephrased' : 'AI Rephrased',
       },
     };
   } else {
-    paper.questions[qIndex] = {
+    targetList[qIndex] = {
       ...mainQ,
       text: rephrased.text,
+      bloomLevel: inferBloomLevel(rephrased.text, mainQ.difficulty),
       source: rephrased.engine === 'gemini-api' ? 'Gemini Rephrased' : 'AI Rephrased',
       reviewed: false,
     };
   }
+  if (setLabel === 'A' || !paper.sets) {
+    paper.questions = targetList;
+  }
   writeDb(db);
 
-  return res.json({ paper, question: paper.questions[qIndex] });
+  return res.json({ paper, question: targetList[qIndex] });
 });
 
-// Finalize paper & mark its bank questions (including choice alternatives) as used
+// Finalize paper & mark its bank questions (across all sets, including choice alternatives) as used
 app.post('/api/papers/:id/finalize', (req, res) => {
   const db = readDb();
   const paper = db.papers.find((p) => p.id === req.params.id);
@@ -437,8 +699,12 @@ app.post('/api/papers/:id/finalize', (req, res) => {
     return res.status(404).json({ error: 'Paper not found.' });
   }
 
+  const allQuestions = paper.sets
+    ? Object.values(paper.sets).flat()
+    : paper.questions;
+
   const usedIds = new Set(
-    paper.questions.flatMap((q) => (q.alternative ? [q.id, q.alternative.id] : [q.id]))
+    allQuestions.flatMap((q) => (q.alternative ? [q.id, q.alternative.id] : [q.id]))
   );
   db.questionBank = db.questionBank.map((q) =>
     usedIds.has(q.id) ? { ...q, used: true } : q
